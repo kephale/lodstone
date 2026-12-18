@@ -355,7 +355,9 @@ class Planner:
         selection = tuple(-1 if value is None else int(value) for value in view.index)
         level_selection = _selection_at_level(pyramid, view, level_index)
         result: list[Tile] = []
-        for grid_cell in product(*grids):
+        for grid_cell in _visible_grid_cells(
+            level.voxel_to_world, grids, level_selection, view
+        ):
             grid_index = tuple(cell[0] for cell in grid_cell)
             start = []
             stop = []
@@ -907,6 +909,72 @@ class _Projection:
         self.priority = priority
         self.center_distance = center_distance
         self.depth = depth
+
+
+_VISIBILITY_BATCH_CELLS = 65_536
+# Widen the batched test slightly so cells within rounding of the clip
+# boundary still reach the exact per-region projection, which decides.
+_VISIBILITY_SLACK = 1e-9
+
+
+def _visible_grid_cells(
+    matrix: np.ndarray,
+    grids: Sequence[Sequence[tuple[int, int, int]]],
+    level_selection: Sequence[int | None],
+    view: View,
+):
+    """Yield the grid cells of a level that may be visible, in product order.
+
+    Planning used to project every cell of the target level one at a time.
+    On deep pyramids the finest levels have millions of cells (1.4 million
+    64x128x128 blocks for a 1.4 TB image), which took over a minute even
+    though a zoomed view sees a few hundred. This applies the same clip-space
+    visibility rule as ``_projection_from_clip`` to whole batches in numpy and
+    yields only cells that pass, in the order ``itertools.product`` would.
+    """
+
+    counts = [len(cells) for cells in grids]
+    total = math.prod(counts)
+    if total == 0:
+        return
+    tables = [np.asarray(cells, dtype=np.int64).reshape(-1, 3) for cells in grids]
+    free_axes = [axis for axis, selected in enumerate(level_selection) if selected is None]
+    displayed = view.displayed_axes
+    corners = list(product((0, 1), repeat=len(displayed)))
+    ndim = len(level_selection)
+    for batch_start in range(0, total, _VISIBILITY_BATCH_CELLS):
+        flat = np.arange(batch_start, min(total, batch_start + _VISIBILITY_BATCH_CELLS))
+        indices = np.unravel_index(flat, counts)
+        starts = np.empty((len(flat), ndim), dtype=np.float64)
+        stops = np.empty((len(flat), ndim), dtype=np.float64)
+        for axis, selected in enumerate(level_selection):
+            if selected is not None:
+                starts[:, axis] = selected
+                stops[:, axis] = selected + 1
+        for display_i, axis in enumerate(free_axes):
+            starts[:, axis] = tables[display_i][indices[display_i], 1]
+            stops[:, axis] = tables[display_i][indices[display_i], 2]
+        centers = (starts + stops) / 2.0
+        points = np.repeat(centers[:, None, :], len(corners), axis=1)
+        for corner_index, corner in enumerate(corners):
+            for local_axis, data_axis in enumerate(displayed):
+                source = stops if corner[local_axis] else starts
+                points[:, corner_index, data_axis] = source[:, data_axis]
+        local = _local_world(matrix, points.reshape(-1, ndim), displayed)
+        clip = _clip_points(local, view).reshape(len(flat), len(corners), 3)
+        finite = np.all(np.isfinite(clip), axis=2)
+        high = np.max(np.where(finite[:, :, None], clip, -np.inf), axis=1)
+        low = np.min(np.where(finite[:, :, None], clip, np.inf), axis=1)
+        maybe = (
+            np.any(finite, axis=1)
+            & np.all(high >= -1.0 - _VISIBILITY_SLACK, axis=1)
+            & np.all(low <= 1.0 + _VISIBILITY_SLACK, axis=1)
+        )
+        for position in np.flatnonzero(maybe):
+            yield tuple(
+                grids[display_i][int(indices[display_i][position])]
+                for display_i in range(len(grids))
+            )
 
 
 def _project_region(matrix: np.ndarray, region: Region, view: View) -> _Projection:
