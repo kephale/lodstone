@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
-from itertools import product
+from itertools import combinations, product
 
 import numpy as np
 
@@ -732,6 +732,51 @@ def _local_world(
     return local
 
 
+def _clip_homogeneous(points: np.ndarray, view: View) -> np.ndarray:
+    homogeneous = np.concatenate(
+        [points, np.ones((len(points), 1), dtype=np.float64)], axis=1
+    )
+    return (view.world_to_clip @ homogeneous.T).T
+
+
+def _outside_frustum(clip: np.ndarray) -> np.ndarray:
+    """Whether all corners lie beyond one frustum plane, per corner set.
+
+    ``clip`` holds homogeneous clip coordinates shaped ``(..., corners, 4)``.
+    Testing planes before the perspective divide stays correct for corners
+    behind the camera, whose divided coordinates are mirrored back onto the
+    screen.
+    """
+
+    x, y, z, w = (clip[..., axis] for axis in range(4))
+    planes = (x - w, -x - w, y - w, -y - w, z - w, -z - w)
+    return np.any([np.all(plane > 0.0, axis=-1) for plane in planes], axis=0)
+
+
+def _in_front_ndc(clip: np.ndarray) -> np.ndarray:
+    """Normalized device coordinates of a corner set's part before the near plane.
+
+    Corners behind the near plane are replaced by the near-plane crossings of
+    the segments joining them to corners in front, which bound the visible
+    part of the convex hull.
+    """
+
+    near = clip[:, 2] + clip[:, 3]
+    front = near >= 0.0
+    if front.all():
+        return clip[:, :3] / clip[:, 3:]
+    points = [clip[front]]
+    for first, second in combinations(range(len(clip)), 2):
+        if (near[first] >= 0.0) != (near[second] >= 0.0):
+            amount = near[first] / (near[first] - near[second])
+            points.append((clip[first] + amount * (clip[second] - clip[first]))[None])
+    kept = np.concatenate(points, axis=0)
+    w = kept[:, 3]
+    safe = np.where(np.abs(w) < 1e-12, np.nan, w)
+    ndc = kept[:, :3] / safe[:, None]
+    return ndc[np.all(np.isfinite(ndc), axis=1)]
+
+
 def _clip_points(points: np.ndarray, view: View) -> np.ndarray:
     homogeneous = np.concatenate(
         [points, np.ones((len(points), 1), dtype=np.float64)], axis=1
@@ -938,7 +983,9 @@ def _visible_grid_cells(
     if total == 0:
         return
     tables = [np.asarray(cells, dtype=np.int64).reshape(-1, 3) for cells in grids]
-    free_axes = [axis for axis, selected in enumerate(level_selection) if selected is None]
+    free_axes = [
+        axis for axis, selected in enumerate(level_selection) if selected is None
+    ]
     displayed = view.displayed_axes
     corners = list(product((0, 1), repeat=len(displayed)))
     ndim = len(level_selection)
@@ -961,15 +1008,13 @@ def _visible_grid_cells(
                 source = stops if corner[local_axis] else starts
                 points[:, corner_index, data_axis] = source[:, data_axis]
         local = _local_world(matrix, points.reshape(-1, ndim), displayed)
-        clip = _clip_points(local, view).reshape(len(flat), len(corners), 3)
-        finite = np.all(np.isfinite(clip), axis=2)
-        high = np.max(np.where(finite[:, :, None], clip, -np.inf), axis=1)
-        low = np.min(np.where(finite[:, :, None], clip, np.inf), axis=1)
-        maybe = (
-            np.any(finite, axis=1)
-            & np.all(high >= -1.0 - _VISIBILITY_SLACK, axis=1)
-            & np.all(low <= 1.0 + _VISIBILITY_SLACK, axis=1)
-        )
+        clip = _clip_homogeneous(local, view).reshape(len(flat), len(corners), 4)
+        # Widen by the slack so cells on the boundary still reach the exact
+        # per-region projection, which decides.
+        widened = clip.copy()
+        widened[..., 3] *= 1.0 + _VISIBILITY_SLACK
+        finite = np.all(np.isfinite(clip), axis=(1, 2))
+        maybe = finite & ~_outside_frustum(widened)
         for position in np.flatnonzero(maybe):
             yield tuple(
                 grids[display_i][int(indices[display_i][position])]
@@ -1005,18 +1050,26 @@ def _project_regions(
             points[:, corner_index, data_axis] = source[:, data_axis]
     flat = points.reshape(-1, points.shape[-1])
     local = _local_world(matrix, flat, displayed)
-    clip = _clip_points(local, view).reshape(len(regions), len(corners), 3)
-    return [_projection_from_clip(region_clip, view) for region_clip in clip]
+    clip = _clip_homogeneous(local, view).reshape(len(regions), len(corners), 4)
+    outside = _outside_frustum(clip)
+    return [
+        _projection_from_clip(region_clip, view, bool(region_outside))
+        for region_clip, region_outside in zip(clip, outside, strict=True)
+    ]
 
 
-def _projection_from_clip(clip: np.ndarray, view: View) -> _Projection:
-    finite = np.all(np.isfinite(clip), axis=1)
-    if not np.any(finite):
+def _projection_from_clip(
+    homogeneous: np.ndarray, view: View, outside: bool
+) -> _Projection:
+    if not np.all(np.isfinite(homogeneous)):
         return _Projection(False, math.inf)
-    clip = clip[finite]
-    visible = bool(
-        np.all(np.max(clip, axis=0) >= -1.0) and np.all(np.min(clip, axis=0) <= 1.0)
-    )
+    # Rank by the part in front of the near plane only: dividing corners
+    # behind the camera mirrors them onto the screen, which once made blocks
+    # behind the viewer of a tilted, zoomed plane look central and visible.
+    clip = _in_front_ndc(homogeneous)
+    if not len(clip):
+        return _Projection(False, math.inf)
+    visible = not outside
     # Distance to the projected hull, rather than distance to its mean,
     # makes a block containing the crosshair unambiguously central.  The old
     # centroid metric could prefer a small neighbouring block over a large
