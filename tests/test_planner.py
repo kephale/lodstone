@@ -75,6 +75,26 @@ def test_zoomed_in_view_selects_finest_level(ortho_view) -> None:
     assert plan.target_level == 0
 
 
+def test_level_block_shapes_override_the_layout_block_shape(ortho_view) -> None:
+    source = _pyramid()
+    view = ortho_view((256, 256), viewport=(512, 512), extent_scale=1.0)
+    layout = Layout(block_shape=(32, 32), level_block_shapes=((16, 64), None))
+
+    plan = Planner(progressive=True).plan(source.pyramid, view, layout)
+
+    def shapes(level: int) -> set[tuple[int, ...]]:
+        return {tile.region.shape for tile in plan.wanted if tile.level == level}
+
+    assert shapes(0) == {(16, 64)}
+    # Levels without an override, or past the end, use block_shape.
+    assert shapes(2) == {(32, 32)}
+
+
+def test_level_block_shapes_are_validated() -> None:
+    with pytest.raises(ValueError, match="level_block_shapes"):
+        Layout(level_block_shapes=((0, 8),))
+
+
 def test_rectilinear_chunk_containing_crosshair_has_first_priority() -> None:
     source = ArrayPyramidSource(
         [np.zeros((100, 200), dtype=np.uint8)],

@@ -273,13 +273,15 @@ class Planner:
         for axis, value in enumerate(view.index):
             if value is not None and not 0 <= value < pyramid.levels[0].shape[axis]:
                 raise ValueError(f"index {value} is outside axis {axis}")
-        if layout.block_shape is not None and len(layout.block_shape) not in (
-            len(view.displayed_axes),
-            pyramid.ndim,
-        ):
-            raise ValueError(
-                "block_shape must match displayed or complete data dimensionality"
-            )
+        shapes = [layout.block_shape, *(layout.level_block_shapes or ())]
+        for shape in shapes:
+            if shape is not None and len(shape) not in (
+                len(view.displayed_axes),
+                pyramid.ndim,
+            ):
+                raise ValueError(
+                    "block_shape must match displayed or complete data dimensionality"
+                )
 
     def _select_level(
         self,
@@ -351,7 +353,7 @@ class Planner:
         content_priority: Callable[[int, Region], float] | None = None,
     ) -> list[Tile]:
         level = pyramid.levels[level_index]
-        grids = _display_grid(layout, level, view.displayed_axes)
+        grids = _display_grid(layout, level, view.displayed_axes, level_index)
         selection = tuple(-1 if value is None else int(value) for value in view.index)
         level_selection = _selection_at_level(pyramid, view, level_index)
         result: list[Tile] = []
@@ -518,10 +520,11 @@ def _display_grid(
     layout: Layout,
     level: Level,
     displayed_axes: tuple[int, ...],
+    level_index: int | None = None,
 ) -> list[list[tuple[int, int, int]]]:
     """Return ``(index, start, stop)`` cells for each displayed axis."""
 
-    if layout.block_shape is None:
+    if _layout_block_shape(layout, level_index) is None:
         result = []
         for axis in displayed_axes:
             cells = []
@@ -532,7 +535,7 @@ def _display_grid(
             result.append(cells)
         return result
 
-    block = _display_block_shape(layout, level.chunks, displayed_axes)
+    block = _display_block_shape(layout, level.chunks, displayed_axes, level_index)
     return [
         [
             (index, index * block[i], min((index + 1) * block[i], level.shape[axis]))
@@ -542,16 +545,29 @@ def _display_grid(
     ]
 
 
+def _layout_block_shape(
+    layout: Layout, level_index: int | None
+) -> tuple[int, ...] | None:
+    shapes = layout.level_block_shapes
+    if shapes is not None and level_index is not None and level_index < len(shapes):
+        shape = shapes[level_index]
+        if shape is not None:
+            return shape
+    return layout.block_shape
+
+
 def _display_block_shape(
     layout: Layout,
     native_chunks: tuple[int, ...],
     displayed_axes: tuple[int, ...],
+    level_index: int | None = None,
 ) -> tuple[int, ...]:
-    if layout.block_shape is None:
+    shape = _layout_block_shape(layout, level_index)
+    if shape is None:
         return tuple(native_chunks[axis] for axis in displayed_axes)
-    if len(layout.block_shape) == len(displayed_axes):
-        return layout.block_shape
-    return tuple(layout.block_shape[axis] for axis in displayed_axes)
+    if len(shape) == len(displayed_axes):
+        return shape
+    return tuple(shape[axis] for axis in displayed_axes)
 
 
 def _tiles_nbytes(tiles: list[Tile], pyramid: Pyramid) -> int:
