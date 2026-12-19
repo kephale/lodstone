@@ -78,6 +78,55 @@ def nearest_resample_region(
     return result if copied else result.copy()
 
 
+def covered_region(
+    source_region: Region,
+    source_transform: np.ndarray,
+    destination_region: Region,
+    destination_transform: np.ndarray,
+    source_shape: Sequence[int] | None = None,
+) -> Region | None:
+    """The part of ``destination_region`` whose voxel centers fall in the source window.
+
+    Edges of the source window that are also edges of its level (given by
+    ``source_shape``) do not bound the result: a finer level can extend a
+    fraction of a coarse voxel beyond the coarse level, and clamping to the
+    data's own edge is the right backdrop there. Elsewhere, clamping would
+    stretch the window's edge voxels across data it does not hold.
+    """
+
+    ndim = destination_region.ndim
+    source_transform = _axis_aligned_transform(source_transform, ndim, "source")
+    destination_transform = _axis_aligned_transform(
+        destination_transform, ndim, "destination"
+    )
+    start, stop = [], []
+    for axis in range(ndim):
+        coordinates = np.arange(
+            destination_region.start[axis],
+            destination_region.stop[axis],
+            dtype=np.float64,
+        )
+        world = (coordinates + 0.5) * destination_transform[
+            axis, axis
+        ] + destination_transform[axis, ndim]
+        source_coordinates = np.floor(
+            (world - source_transform[axis, ndim]) / source_transform[axis, axis]
+        )
+        low = source_region.start[axis]
+        high = source_region.stop[axis]
+        inside = np.ones(coordinates.shape, dtype=bool)
+        if source_shape is None or low > 0:
+            inside &= source_coordinates >= low
+        if source_shape is None or high < source_shape[axis]:
+            inside &= source_coordinates < high
+        indices = np.flatnonzero(inside)
+        if not indices.size:
+            return None
+        start.append(destination_region.start[axis] + int(indices[0]))
+        stop.append(destination_region.start[axis] + int(indices[-1]) + 1)
+    return Region(tuple(start), tuple(stop))
+
+
 def fill_unloaded_chunks(
     destination: np.ndarray,
     destination_region: Region,

@@ -234,3 +234,60 @@ def test_composed_residency_repairs_only_unloaded_fine_chunks() -> None:
 
     assert np.all(fine_window.data[:, :4] == 9)
     assert np.all(fine_window.data[:, 4:] == 5)
+
+
+def test_partial_coarse_window_does_not_stretch_over_the_fine_window() -> None:
+    transforms = [np.eye(3), np.diag([2.0, 2.0, 1.0]), np.diag([4.0, 4.0, 1.0])]
+    source = ArrayPyramidSource(
+        [
+            np.zeros((8, 16), dtype=np.uint8),
+            np.zeros((4, 8), dtype=np.uint8),
+            np.zeros((2, 4), dtype=np.uint8),
+        ],
+        chunks=[(4, 4), (2, 2), (2, 2)],
+        transforms=transforms,
+    )
+    arrays = ResidentArrays(source.pyramid, compose=True)
+    coarsest = _tile(2, (0, 0), (2, 4), phase=0)
+    # The intermediate level holds only the left half of the fine window.
+    middle = _tile(1, (0, 0), (4, 4), phase=1)
+    fine = _tile(0, (0, 0), (8, 16), phase=2)
+    arrays.prepare(_plan(coarsest, middle, fine))
+
+    arrays.apply(
+        [
+            Update(
+                coarsest.key,
+                coarsest.region,
+                np.full((2, 4), 2, dtype=np.uint8),
+                transforms[2],
+            )
+        ]
+    )
+    middle_data = np.ones((4, 4), dtype=np.uint8)
+    middle_data[:, -1] = 7  # The window's edge column.
+    arrays.apply([Update(middle.key, middle.region, middle_data, transforms[1])])
+
+    fine_window = arrays.windows[0]
+    assert np.all(fine_window.data[:, 6:8] == 7)
+    # Beyond the intermediate window the coarsest level shows, not its edge.
+    assert np.all(fine_window.data[:, 8:] == 2)
+
+
+def test_covered_region_clamps_only_at_the_data_edge() -> None:
+    from lodstone.composition import covered_region
+
+    coarse = np.diag([2.0, 1.0])
+    # A 9-voxel fine level over a 4-voxel coarse one: voxel 8 lies past
+    # the coarse data, which still makes the best backdrop there.
+    assert covered_region(
+        Region((0,), (4,)), coarse, Region((0,), (9,)), np.eye(2), (4,)
+    ) == Region((0,), (9,))
+    # A window that ends inside its level covers only its own extent.
+    assert covered_region(
+        Region((1,), (3,)), coarse, Region((0,), (9,)), np.eye(2), (4,)
+    ) == Region((2,), (6,))
+    assert (
+        covered_region(Region((1,), (3,)), coarse, Region((6,), (9,)), np.eye(2), (4,))
+        is None
+    )
