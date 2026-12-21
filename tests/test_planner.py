@@ -816,3 +816,68 @@ def test_sparse_crop_spends_budget_on_tiles_not_empty_gap(ortho_view):
     assert {t.key for t in sparse.desired} == keep
     assert len(dense.desired) == 1
     assert sum(t.region.size * 2 for t in sparse.desired) == 4096
+
+
+def _perspective(fov_degrees: float = 40.0, near: float = 0.5, far: float = 2000.0):
+    projection = np.zeros((4, 4))
+    projection[0, 0] = projection[1, 1] = 1 / np.tan(np.radians(fov_degrees / 2))
+    projection[2, 2] = -(far + near) / (far - near)
+    projection[2, 3] = -(2 * far * near) / (far - near)
+    projection[3, 2] = -1.0
+    return projection
+
+
+@pytest.mark.parametrize("batch_cells", [7, 65_536])
+def test_batched_visibility_plans_like_testing_every_cell(
+    monkeypatch, batch_cells
+) -> None:
+    import itertools
+
+    from lodstone import planner as planner_module
+
+    source = ArrayPyramidSource(
+        [
+            np.zeros((64, 96, 80), dtype=np.uint8),
+            np.zeros((32, 48, 40), dtype=np.uint8),
+        ],
+        transforms=[np.eye(4), np.diag([2.0, 2.0, 2.0, 1.0])],
+        chunks=[(16, 16, 16)] * 2,
+    )
+    layout = Layout(kind="dense", block_shape=(16, 16, 16), memory_limit=1 << 30)
+    rng = np.random.default_rng(7)
+    center = np.asarray((32.0, 48.0, 40.0))
+    views = []
+    for _ in range(12):
+        direction = rng.normal(size=3)
+        direction /= np.linalg.norm(direction)
+        # From far outside to inside the volume, so cells straddle the
+        # frustum and some lie behind the camera.
+        eye = center + direction * rng.uniform(5.0, 200.0)
+        target = center + rng.normal(scale=20.0, size=3)
+        up = np.cross(direction, rng.normal(size=3))
+        world_to_clip = _perspective() @ _look_at(eye, target, up)
+        views.append(View((0, 1, 2), (None, None, None), (640, 480), world_to_clip))
+
+    def plans():
+        planner = Planner(progressive=True)
+        return [planner.plan(source.pyramid, view, layout) for view in views]
+
+    monkeypatch.setattr(planner_module, "_VISIBILITY_BATCH_CELLS", batch_cells)
+    batched = plans()
+    # The reference: every cell goes to the exact per-region projection.
+    monkeypatch.setattr(
+        planner_module,
+        "_visible_grid_cells",
+        lambda matrix, grids, selection, view: itertools.product(*grids),
+    )
+    reference = plans()
+
+    assert any(plan.wanted for plan in batched)
+    assert any(
+        0 < len({tile.key for tile in plan.wanted if tile.level == 0}) < 4 * 6 * 5
+        for plan in batched
+    )  # Some views see part of the finest level, not all or nothing.
+    for got, expected in zip(batched, reference, strict=True):
+        assert got.target_level == expected.target_level
+        assert got.wanted == expected.wanted
+        assert got.retain == expected.retain
