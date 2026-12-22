@@ -262,6 +262,10 @@ class Layout:
 
     kind: Literal["dense", "tiled", "bricked"] = "dense"
     block_shape: tuple[int, ...] | None = None
+    # Optional per-level block shapes overriding ``block_shape``, for example
+    # thinner blocks where a level's chunks are thin; ``None`` entries (and
+    # levels past the end) use ``block_shape``.
+    level_block_shapes: tuple[tuple[int, ...] | None, ...] | None = None
     mixed_lod: bool = False
     memory_limit: int = 1 << 30
     squeeze_hidden: bool = True
@@ -275,6 +279,11 @@ class Layout:
             value <= 0 for value in self.block_shape
         ):
             raise ValueError("block_shape dimensions must be positive")
+        if self.level_block_shapes is not None and any(
+            shape is not None and any(value <= 0 for value in shape)
+            for shape in self.level_block_shapes
+        ):
+            raise ValueError("level_block_shapes dimensions must be positive")
         if self.memory_limit <= 0:
             raise ValueError("memory_limit must be positive")
         if self.max_axis_extent is not None and self.max_axis_extent <= 0:

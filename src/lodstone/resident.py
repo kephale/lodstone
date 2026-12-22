@@ -11,7 +11,7 @@ from typing import Any
 
 import numpy as np
 
-from .composition import fill_unloaded_chunks, nearest_resample_region
+from .composition import covered_region, fill_unloaded_chunks, nearest_resample_region
 from .grid import regular_axis_boundaries
 from .model import Level, Plan, Pyramid, Region, Tile, TileKey, Update
 
@@ -396,18 +396,29 @@ def _compose_windows(
             (level for level in windows if level < source_level), reverse=True
         ):
             destination = windows[destination_level]
+            # Only where the source window holds data: clamping to the edge
+            # of a partial window would stretch its edge voxels.
+            covered = covered_region(
+                source.region,
+                source.transform,
+                destination.region,
+                destination.transform,
+                pyramid.levels[source_level].shape,
+            )
+            if covered is None:
+                continue
             content = nearest_resample_region(
                 source.data,
                 source.region,
                 source.transform,
-                destination.region,
+                covered,
                 destination.transform,
             )
             repaired = fill_unloaded_chunks(
                 destination.data,
                 destination.region,
                 content,
-                destination.region,
+                covered,
                 tuple(
                     pyramid.levels[destination_level].chunk_sizes(axis)
                     for axis in range(pyramid.ndim)

@@ -75,6 +75,26 @@ def test_zoomed_in_view_selects_finest_level(ortho_view) -> None:
     assert plan.target_level == 0
 
 
+def test_level_block_shapes_override_the_layout_block_shape(ortho_view) -> None:
+    source = _pyramid()
+    view = ortho_view((256, 256), viewport=(512, 512), extent_scale=1.0)
+    layout = Layout(block_shape=(32, 32), level_block_shapes=((16, 64), None))
+
+    plan = Planner(progressive=True).plan(source.pyramid, view, layout)
+
+    def shapes(level: int) -> set[tuple[int, ...]]:
+        return {tile.region.shape for tile in plan.wanted if tile.level == level}
+
+    assert shapes(0) == {(16, 64)}
+    # Levels without an override, or past the end, use block_shape.
+    assert shapes(2) == {(32, 32)}
+
+
+def test_level_block_shapes_are_validated() -> None:
+    with pytest.raises(ValueError, match="level_block_shapes"):
+        Layout(level_block_shapes=((0, 8),))
+
+
 def test_rectilinear_chunk_containing_crosshair_has_first_priority() -> None:
     source = ArrayPyramidSource(
         [np.zeros((100, 200), dtype=np.uint8)],
@@ -131,6 +151,57 @@ def test_perspective_lod_uses_near_visible_voxel_footprint() -> None:
     )
 
     assert plan.target_level == 0
+
+
+def _look_at(eye, target, up) -> np.ndarray:
+    forward = np.asarray(target, dtype=np.float64) - eye
+    forward /= np.linalg.norm(forward)
+    side = np.cross(forward, up)
+    side /= np.linalg.norm(side)
+    upward = np.cross(side, forward)
+    matrix = np.eye(4)
+    matrix[0, :3], matrix[1, :3], matrix[2, :3] = side, upward, -forward
+    matrix[:3, 3] = -matrix[:3, :3] @ eye
+    return matrix
+
+
+def test_tilted_plane_skips_blocks_behind_the_camera() -> None:
+    # A camera close above a tilted image plane: the plane continues behind
+    # the viewer. Dividing those corners by a negative w mirrors them onto the
+    # screen, which once planned blocks behind the camera as central.
+    near, far = 0.1, 1000.0
+    projection = np.zeros((4, 4))
+    projection[0, 0] = projection[1, 1] = 1 / np.tan(np.radians(30))
+    projection[2, 2] = -(far + near) / (far - near)
+    projection[2, 3] = -(2 * far * near) / (far - near)
+    projection[3, 2] = -1.0
+    eye = np.asarray((525.0, 490.0, 4.0))  # scene x, y, z above the plane z = 0
+    camera = _look_at(eye, (525.0, 515.0, 0.0), np.asarray((0.0, 1.0, 0.0)))
+    xyz_from_local = np.zeros((4, 4))  # local (y, x, 0) to scene (x, y, z)
+    xyz_from_local[0, 1] = xyz_from_local[1, 0] = xyz_from_local[3, 3] = 1.0
+    world_to_clip = projection @ camera @ xyz_from_local
+    source = ArrayPyramidSource(
+        [np.zeros((1000, 1000), dtype=np.uint8)], chunks=[(50, 50)]
+    )
+    view = View((0, 1), (None, None), (800, 600), world_to_clip)
+
+    plan = Planner(progressive=False).plan(
+        source.pyramid, view, Layout(kind="tiled", memory_limit=1 << 30)
+    )
+
+    def sees(region: Region) -> bool:
+        ys = np.linspace(region.start[0], region.stop[0], 6)
+        xs = np.linspace(region.start[1], region.stop[1], 6)
+        points = np.asarray([(y, x, 0.0, 1.0) for y in ys for x in xs])
+        clip = (world_to_clip @ points.T).T
+        front = clip[:, 3] > 0
+        ndc = clip[front, :3] / clip[front, 3:]
+        return bool(np.any(np.all(np.abs(ndc) <= 1.0, axis=1)))
+
+    assert plan.wanted
+    assert all(sees(tile.region) for tile in plan.wanted)
+    # The block under the crosshair, where the view ray meets the plane, comes first.
+    assert plan.wanted[0].region == Region((500, 500), (550, 550))
 
 
 def test_progressive_plan_puts_coarse_coverage_first(ortho_view) -> None:
@@ -745,3 +816,68 @@ def test_sparse_crop_spends_budget_on_tiles_not_empty_gap(ortho_view):
     assert {t.key for t in sparse.desired} == keep
     assert len(dense.desired) == 1
     assert sum(t.region.size * 2 for t in sparse.desired) == 4096
+
+
+def _perspective(fov_degrees: float = 40.0, near: float = 0.5, far: float = 2000.0):
+    projection = np.zeros((4, 4))
+    projection[0, 0] = projection[1, 1] = 1 / np.tan(np.radians(fov_degrees / 2))
+    projection[2, 2] = -(far + near) / (far - near)
+    projection[2, 3] = -(2 * far * near) / (far - near)
+    projection[3, 2] = -1.0
+    return projection
+
+
+@pytest.mark.parametrize("batch_cells", [7, 65_536])
+def test_batched_visibility_plans_like_testing_every_cell(
+    monkeypatch, batch_cells
+) -> None:
+    import itertools
+
+    from lodstone import planner as planner_module
+
+    source = ArrayPyramidSource(
+        [
+            np.zeros((64, 96, 80), dtype=np.uint8),
+            np.zeros((32, 48, 40), dtype=np.uint8),
+        ],
+        transforms=[np.eye(4), np.diag([2.0, 2.0, 2.0, 1.0])],
+        chunks=[(16, 16, 16)] * 2,
+    )
+    layout = Layout(kind="dense", block_shape=(16, 16, 16), memory_limit=1 << 30)
+    rng = np.random.default_rng(7)
+    center = np.asarray((32.0, 48.0, 40.0))
+    views = []
+    for _ in range(12):
+        direction = rng.normal(size=3)
+        direction /= np.linalg.norm(direction)
+        # From far outside to inside the volume, so cells straddle the
+        # frustum and some lie behind the camera.
+        eye = center + direction * rng.uniform(5.0, 200.0)
+        target = center + rng.normal(scale=20.0, size=3)
+        up = np.cross(direction, rng.normal(size=3))
+        world_to_clip = _perspective() @ _look_at(eye, target, up)
+        views.append(View((0, 1, 2), (None, None, None), (640, 480), world_to_clip))
+
+    def plans():
+        planner = Planner(progressive=True)
+        return [planner.plan(source.pyramid, view, layout) for view in views]
+
+    monkeypatch.setattr(planner_module, "_VISIBILITY_BATCH_CELLS", batch_cells)
+    batched = plans()
+    # The reference: every cell goes to the exact per-region projection.
+    monkeypatch.setattr(
+        planner_module,
+        "_visible_grid_cells",
+        lambda matrix, grids, selection, view: itertools.product(*grids),
+    )
+    reference = plans()
+
+    assert any(plan.wanted for plan in batched)
+    assert any(
+        0 < len({tile.key for tile in plan.wanted if tile.level == 0}) < 4 * 6 * 5
+        for plan in batched
+    )  # Some views see part of the finest level, not all or nothing.
+    for got, expected in zip(batched, reference, strict=True):
+        assert got.target_level == expected.target_level
+        assert got.wanted == expected.wanted
+        assert got.retain == expected.retain
