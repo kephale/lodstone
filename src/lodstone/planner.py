@@ -780,13 +780,16 @@ def _in_front_ndc(clip: np.ndarray) -> np.ndarray:
     near = clip[:, 2] + clip[:, 3]
     front = near >= 0.0
     if front.all():
-        return clip[:, :3] / clip[:, 3:]
-    points = [clip[front]]
-    for first, second in combinations(range(len(clip)), 2):
-        if (near[first] >= 0.0) != (near[second] >= 0.0):
-            amount = near[first] / (near[first] - near[second])
-            points.append((clip[first] + amount * (clip[second] - clip[first]))[None])
-    kept = np.concatenate(points, axis=0)
+        kept = clip
+    else:
+        points = [clip[front]]
+        for first, second in combinations(range(len(clip)), 2):
+            if (near[first] >= 0.0) != (near[second] >= 0.0):
+                amount = near[first] / (near[first] - near[second])
+                points.append(
+                    (clip[first] + amount * (clip[second] - clip[first]))[None]
+                )
+        kept = np.concatenate(points, axis=0)
     w = kept[:, 3]
     safe = np.where(np.abs(w) < 1e-12, np.nan, w)
     ndc = kept[:, :3] / safe[:, None]
@@ -1026,9 +1029,10 @@ def _visible_grid_cells(
         local = _local_world(matrix, points.reshape(-1, ndim), displayed)
         clip = _clip_homogeneous(local, view).reshape(len(flat), len(corners), 4)
         # Widen by the slack so cells on the boundary still reach the exact
-        # per-region projection, which decides.
+        # per-region projection, which decides. Adding to w unconditionally
+        # widens the frustum even for behind-camera corners with w <= 0.
         widened = clip.copy()
-        widened[..., 3] *= 1.0 + _VISIBILITY_SLACK
+        widened[..., 3] += _VISIBILITY_SLACK * (np.abs(widened[..., 3]) + 1.0)
         finite = np.all(np.isfinite(clip), axis=(1, 2))
         maybe = finite & ~_outside_frustum(widened)
         for position in np.flatnonzero(maybe):

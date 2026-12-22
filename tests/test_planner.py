@@ -881,3 +881,40 @@ def test_batched_visibility_plans_like_testing_every_cell(
         assert got.target_level == expected.target_level
         assert got.wanted == expected.wanted
         assert got.retain == expected.retain
+
+
+def test_layout_positional_arguments_remain_compatible() -> None:
+    layout = Layout("dense", (32, 32), True)
+    assert layout.kind == "dense"
+    assert layout.block_shape == (32, 32)
+    assert layout.mixed_lod is True
+    assert layout.level_block_shapes is None
+
+
+def test_in_front_ndc_guards_degenerate_zero_w_in_front_fast_path() -> None:
+    from lodstone.planner import _in_front_ndc
+
+    clip = np.array([[0.0, 0.0, 1.0, 0.0], [1.0, 2.0, 0.5, 2.0]], dtype=np.float64)
+    ndc = _in_front_ndc(clip)
+    assert ndc.shape == (1, 3)
+    np.testing.assert_allclose(ndc[0], (0.5, 1.0, 0.25))
+
+
+def test_batched_visibility_widening_keeps_boundary_negative_w_corner() -> None:
+    from lodstone.planner import _VISIBILITY_SLACK, _outside_frustum
+
+    # All corners are outside x > w except one behind-camera corner (w < 0)
+    # barely inside x <= w. Widening w must never flip that corner outside.
+    clip = np.array(
+        [
+            [
+                [2.0, 0.0, 0.0, 1.0],
+                [-1.0 - 1e-12, 0.0, 0.0, -1.0],
+            ]
+        ],
+        dtype=np.float64,
+    )
+    assert not _outside_frustum(clip)[0]
+    widened = clip.copy()
+    widened[..., 3] += _VISIBILITY_SLACK * (np.abs(widened[..., 3]) + 1.0)
+    assert not _outside_frustum(widened)[0]

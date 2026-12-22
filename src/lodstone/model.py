@@ -262,10 +262,6 @@ class Layout:
 
     kind: Literal["dense", "tiled", "bricked"] = "dense"
     block_shape: tuple[int, ...] | None = None
-    # Optional per-level block shapes overriding ``block_shape``, for example
-    # thinner blocks where a level's chunks are thin; ``None`` entries (and
-    # levels past the end) use ``block_shape``.
-    level_block_shapes: tuple[tuple[int, ...] | None, ...] | None = None
     mixed_lod: bool = False
     memory_limit: int = 1 << 30
     squeeze_hidden: bool = True
@@ -273,6 +269,10 @@ class Layout:
     memory_policy: Literal["coarsen", "crop"] = "coarsen"
     focus_depth_weight: float | None = None
     focus_depth_target: float | None = None
+    # Optional per-level block shapes overriding ``block_shape``, for example
+    # thinner blocks where a level's chunks are thin; ``None`` entries (and
+    # levels past the end) use ``block_shape``.
+    level_block_shapes: tuple[tuple[int, ...] | None, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.block_shape is not None and any(
