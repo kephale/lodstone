@@ -5,6 +5,31 @@ the 0.1 alpha series and may change between prereleases.
 
 ## Unreleased
 
+## 0.1.0a8 - 2026-12-21
+
+### Performance
+
+- Batch clip-space visibility testing in `Planner` (`_visible_grid_cells`) in
+  NumPy rather than projecting every grid cell one at a time, cutting deep
+  pyramid planning on zoomed views from timeouts to seconds while preserving
+  exact tile selection and order (#48).
+
+### Planning and Composition
+
+- Test frustum visibility against homogeneous clip planes before perspective
+  divide and clip straddling segments against the near plane so behind-camera
+  blocks on tilted perspective planes are no longer mirrored onto the screen
+  (#48).
+- Add optional `Layout.level_block_shapes` so callers can choose thinner blocks
+  on pyramid levels with thin chunks (such as single-plane chunks) while falling
+  back to `block_shape` elsewhere (#48).
+- Limit coarse-to-fine backdrop resampling in `ResidentArrays` to the region
+  actually covered by each coarser resident window (`covered_region`), clamping
+  only at the level's true data edge so partial intermediate windows no longer
+  stretch their edge voxels over a coarser backdrop (#48).
+- Harden `Layout` positional-argument compatibility, sign-safe frustum slack for
+  behind-camera corners, and zero-`w` guards in near-plane projection.
+
 ## 0.1.0a7 - 2026-11-26
 
 ### Datasets
